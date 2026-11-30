@@ -1,7 +1,6 @@
 package folderwatch
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -18,17 +17,10 @@ func TestHoldClosesTheWatchesBelowAFolderUntilReleased(t *testing.T) {
 	}
 	holds := NewHolds()
 	g := &got{}
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() {
-		_ = Run(ctx, Deps{
-			Targets: func() []Target { return []Target{{Key: "source", Dir: src}} },
-			Emit:    g.emit, Quiet: 50 * time.Millisecond, Stable: 100 * time.Millisecond, Retarget: 50 * time.Millisecond, Holds: holds,
-		})
-		close(done)
-	}()
-	t.Cleanup(func() { cancel(); <-done })
-	time.Sleep(200 * time.Millisecond)
+	launch(t, Deps{
+		Targets: func() []Target { return []Target{{Key: "source", Dir: src}} },
+		Emit:    g.emit, Quiet: 50 * time.Millisecond, Stable: 100 * time.Millisecond, Retarget: 50 * time.Millisecond, Holds: holds,
+	})
 
 	release := holds.Hold(t.Context(), proj)
 	moved := proj + " moved"
@@ -39,13 +31,14 @@ func TestHoldClosesTheWatchesBelowAFolderUntilReleased(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = os.WriteFile(filepath.Join(src, "a.txt"), []byte("x"), 0o600)
+	// Absence has no event to wait for: give a leaked watch time to announce.
 	time.Sleep(400 * time.Millisecond)
 	if early := g.count(); early != 0 {
 		t.Fatalf("a held folder was still watched: %d events", early)
 	}
 
+	// Release returns once the watch is back.
 	release()
-	time.Sleep(200 * time.Millisecond)
 	_ = os.WriteFile(filepath.Join(src, "b.txt"), []byte("x"), 0o600)
 	g.wait(t, 1)
 }
@@ -56,20 +49,13 @@ func TestReleasePutsFolderBackUnderWatchImmediately(t *testing.T) {
 	dir := t.TempDir()
 	holds := NewHolds()
 	g := &got{}
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() {
-		_ = Run(ctx, Deps{
-			Targets:  func() []Target { return []Target{{Key: "files", Dir: dir}} },
-			Emit:     g.emit,
-			Quiet:    50 * time.Millisecond,
-			Retarget: time.Hour,
-			Holds:    holds,
-		})
-		close(done)
-	}()
-	t.Cleanup(func() { cancel(); <-done })
-	time.Sleep(200 * time.Millisecond)
+	launch(t, Deps{
+		Targets:  func() []Target { return []Target{{Key: "files", Dir: dir}} },
+		Emit:     g.emit,
+		Quiet:    50 * time.Millisecond,
+		Retarget: time.Hour,
+		Holds:    holds,
+	})
 
 	release := holds.Hold(t.Context(), dir)
 	release()

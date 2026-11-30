@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 type got struct {
 	mu  sync.Mutex
 	evs []Target
+	b   *barrier
 }
 
 func (g *got) emit(t Target) {
@@ -60,17 +62,77 @@ func (g *got) wait(t *testing.T, n int) []string {
 	return nil
 }
 
-func start(t *testing.T, targets func() []Target) *got {
+// barrier lets a test wait on evidence that Run is ready. Run attaches its Holds and reads Targets before it serves
+// any other request, and serves a Hold request only between its other work, so once Targets has been called a Hold
+// round trip returns only after a whole retarget has finished: every folder then existing is watched, every folder
+// then missing is awaited.
+type barrier struct {
+	holds *Holds
+	first chan struct{}
+}
+
+// arm wraps d.Targets to report its first call, and gives d Holds when it has none.
+func arm(d *Deps) *barrier {
+	b := &barrier{holds: d.Holds, first: make(chan struct{})}
+	if b.holds == nil {
+		b.holds = NewHolds()
+		d.Holds = b.holds
+	}
+	inner := d.Targets
+	var once sync.Once
+	d.Targets = func() []Target {
+		once.Do(func() { close(b.first) })
+		return inner()
+	}
+	return b
+}
+
+// wait returns once Run has finished a retarget that began after wait was called.
+func (b *barrier) wait(t *testing.T) {
 	t.Helper()
-	g := &got{}
+	select {
+	case <-b.first:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the watch never read its targets")
+	}
+	b.holds.Hold(t.Context(), filepath.Join(os.TempDir(), "folderwatch-barrier"))()
+}
+
+// launch runs d until the test ends and returns once its first retarget has finished.
+func launch(t *testing.T, d Deps) *barrier {
+	t.Helper()
+	b := arm(&d)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
-		_ = Run(ctx, Deps{Targets: targets, Emit: g.emit, Quiet: 50 * time.Millisecond, Stable: 300 * time.Millisecond, Retarget: 50 * time.Millisecond})
+		_ = Run(ctx, d)
 		close(done)
 	}()
 	t.Cleanup(func() { cancel(); <-done })
-	time.Sleep(200 * time.Millisecond)
+	b.wait(t)
+	return b
+}
+
+// awaitWatched polls fw until it holds a watch on dir, so a test that drives run directly needs no fixed wait.
+func awaitWatched(t *testing.T, fw *fsnotify.Watcher, dir string) {
+	t.Helper()
+	until(t, "a watch on "+dir, func() bool { return slices.Contains(fw.WatchList(), filepath.Clean(dir)) })
+}
+
+// until polls cond every few milliseconds and fails the test when it does not hold within five seconds.
+func until(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+func start(t *testing.T, targets func() []Target) *got {
+	t.Helper()
+	g := &got{}
+	g.b = launch(t, Deps{Targets: targets, Emit: g.emit, Quiet: 50 * time.Millisecond, Stable: 300 * time.Millisecond, Retarget: 50 * time.Millisecond})
 	return g
 }
 
@@ -108,21 +170,14 @@ func TestNonSettleEmitDropsWritingSoALaterSettleIsNotBlocked(t *testing.T) {
 	settle := false
 	g := &got{}
 	changed := make(chan struct{}, 1)
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() {
-		_ = Run(ctx, Deps{
-			Targets: func() []Target {
-				mu.Lock()
-				defer mu.Unlock()
-				return []Target{{Key: "files", Dir: dir, Settle: settle}}
-			},
-			Emit: g.emit, Quiet: 50 * time.Millisecond, Stable: 200 * time.Millisecond, Retarget: time.Hour, Changed: changed,
-		})
-		close(done)
-	}()
-	t.Cleanup(func() { cancel(); <-done })
-	time.Sleep(200 * time.Millisecond)
+	launch(t, Deps{
+		Targets: func() []Target {
+			mu.Lock()
+			defer mu.Unlock()
+			return []Target{{Key: "files", Dir: dir, Settle: settle}}
+		},
+		Emit: g.emit, Quiet: 50 * time.Millisecond, Stable: 200 * time.Millisecond, Retarget: time.Hour, Changed: changed,
+	})
 	if err := os.WriteFile(oldPath, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -166,32 +221,25 @@ func TestEmitDoesNotRunConcurrently(t *testing.T) {
 	inCall := 0
 	overlapped := false
 	finished := make(chan struct{}, 2)
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() {
-		_ = Run(ctx, Deps{
-			Targets: func() []Target {
-				return []Target{{Key: "a", Dir: a}, {Key: "b", Dir: b}}
-			},
-			Quiet: 50 * time.Millisecond,
-			Emit: func(Target) {
-				mu.Lock()
-				if inCall > 0 {
-					overlapped = true
-				}
-				inCall++
-				mu.Unlock()
-				time.Sleep(100 * time.Millisecond)
-				mu.Lock()
-				inCall--
-				mu.Unlock()
-				finished <- struct{}{}
-			},
-		})
-		close(done)
-	}()
-	t.Cleanup(func() { cancel(); <-done })
-	time.Sleep(200 * time.Millisecond)
+	launch(t, Deps{
+		Targets: func() []Target {
+			return []Target{{Key: "a", Dir: a}, {Key: "b", Dir: b}}
+		},
+		Quiet: 50 * time.Millisecond,
+		Emit: func(Target) {
+			mu.Lock()
+			if inCall > 0 {
+				overlapped = true
+			}
+			inCall++
+			mu.Unlock()
+			time.Sleep(100 * time.Millisecond)
+			mu.Lock()
+			inCall--
+			mu.Unlock()
+			finished <- struct{}{}
+		},
+	})
 	_ = os.WriteFile(filepath.Join(a, "x"), []byte("x"), 0o600)
 	_ = os.WriteFile(filepath.Join(b, "x"), []byte("x"), 0o600)
 	for range 2 {
@@ -260,7 +308,7 @@ func TestRetargetStopsOldFolder(t *testing.T) {
 	mu.Lock()
 	cur = b
 	mu.Unlock()
-	time.Sleep(200 * time.Millisecond)
+	g.b.wait(t)
 	_ = os.WriteFile(filepath.Join(a, "x"), nil, 0o600)
 	time.Sleep(300 * time.Millisecond)
 	if n := g.count(); n != 0 {
@@ -343,18 +391,11 @@ func TestRetargetKeepsPendingEvent(t *testing.T) {
 			var mu sync.Mutex
 			key := "beta"
 			g := &got{}
-			ctx, cancel := context.WithCancel(t.Context())
-			done := make(chan struct{})
-			go func() {
-				_ = Run(ctx, Deps{Targets: func() []Target {
-					mu.Lock()
-					defer mu.Unlock()
-					return []Target{{Key: key, Dir: dir, Settle: true}}
-				}, Emit: g.emit, Quiet: c.quiet, Stable: 250 * time.Millisecond, Retarget: 50 * time.Millisecond})
-				close(done)
-			}()
-			t.Cleanup(func() { cancel(); <-done })
-			time.Sleep(200 * time.Millisecond)
+			launch(t, Deps{Targets: func() []Target {
+				mu.Lock()
+				defer mu.Unlock()
+				return []Target{{Key: key, Dir: dir, Settle: true}}
+			}, Emit: g.emit, Quiet: c.quiet, Stable: 250 * time.Millisecond, Retarget: 50 * time.Millisecond})
 			if err := os.WriteFile(filepath.Join(dir, "a.zip"), []byte("x"), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -379,23 +420,27 @@ func TestChangedSignalRetargetsAtOnce(t *testing.T) {
 	cur := a
 	g := &got{}
 	changed := make(chan struct{}, 1)
+	fw, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
-		_ = Run(ctx, Deps{Targets: func() []Target {
+		_ = run(ctx, Deps{Targets: func() []Target {
 			mu.Lock()
 			defer mu.Unlock()
 			return []Target{{Key: "source", Dir: cur}}
-		}, Emit: g.emit, Quiet: 50 * time.Millisecond, Retarget: time.Hour, Changed: changed})
+		}, Emit: g.emit, Quiet: 50 * time.Millisecond, Retarget: time.Hour, Changed: changed}, fw)
 		close(done)
 	}()
-	t.Cleanup(func() { cancel(); <-done })
-	time.Sleep(100 * time.Millisecond)
+	t.Cleanup(func() { cancel(); <-done; _ = fw.Close() })
+	awaitWatched(t, fw, a)
 	mu.Lock()
 	cur = b
 	mu.Unlock()
 	changed <- struct{}{}
-	time.Sleep(100 * time.Millisecond)
+	awaitWatched(t, fw, b)
 	_ = os.WriteFile(filepath.Join(b, "x"), nil, 0o600)
 	g.wait(t, 1)
 }
@@ -416,13 +461,8 @@ func TestAddedFolderDoesNotAnnounceBeforeAnyChange(t *testing.T) {
 		targets = append(targets, Target{Key: "k", Dir: t.TempDir(), Data: i})
 	}
 	g := &got{}
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() {
-		_ = Run(ctx, Deps{Targets: func() []Target { return targets }, Emit: g.emit, Quiet: time.Nanosecond, Retarget: time.Hour})
-		close(done)
-	}()
-	t.Cleanup(func() { cancel(); <-done })
+	launch(t, Deps{Targets: func() []Target { return targets }, Emit: g.emit, Quiet: time.Nanosecond, Retarget: time.Hour})
+	// Absence has no event to wait for: give a spurious timer time to fire.
 	time.Sleep(300 * time.Millisecond)
 	if n := g.count(); n != 0 {
 		t.Fatalf("%d spurious announcements for untouched folders", n)
@@ -438,22 +478,24 @@ func TestStoppedWatchLeavesNoTimerGoroutineWhenFsnotifyCloses(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan struct{})
+	d := Deps{Targets: func() []Target { return []Target{{Key: "k", Dir: missing}} }, Emit: func(Target) {}, Quiet: 20 * time.Millisecond, Retarget: 10 * time.Millisecond}
+	b := arm(&d)
 	go func() {
-		_ = run(ctx, Deps{Targets: func() []Target { return []Target{{Key: "k", Dir: missing}} }, Emit: func(Target) {}, Quiet: 20 * time.Millisecond, Retarget: 10 * time.Millisecond}, fw)
+		_ = run(ctx, d, fw)
 		close(done)
 	}()
-	time.Sleep(100 * time.Millisecond)
+	b.wait(t)
 	if err := os.Mkdir(missing, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(25 * time.Millisecond)
+	// Close as soon as the folder is watched, while its quiet timer is still pending.
+	awaitWatched(t, fw, missing)
 	_ = fw.Close()
 	<-done
-	time.Sleep(200 * time.Millisecond)
-	buf := make([]byte, 1<<20)
-	if stacks := string(buf[:runtime.Stack(buf, true)]); strings.Contains(stacks, "folderwatch.(*watcher).add.func") {
-		t.Fatalf("timer goroutine still blocked:\n%s", stacks)
-	}
+	until(t, "the timer goroutine to unblock", func() bool {
+		buf := make([]byte, 1<<20)
+		return !strings.Contains(string(buf[:runtime.Stack(buf, true)]), "folderwatch.(*watcher).add.func")
+	})
 }
 
 func TestRetargetForgetsFoldersNoLongerTargeted(t *testing.T) {
@@ -464,11 +506,12 @@ func TestRetargetForgetsFoldersNoLongerTargeted(t *testing.T) {
 	set(Target{Key: "k", Dir: dir})
 	g := start(t, func() []Target { mu.Lock(); defer mu.Unlock(); return targets })
 	set()
-	time.Sleep(200 * time.Millisecond)
+	g.b.wait(t)
 	if err := os.Mkdir(dir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	set(Target{Key: "k", Dir: dir})
+	// Absence has no event to wait for: give a spurious announcement time to arrive.
 	time.Sleep(400 * time.Millisecond)
 	if n := g.count(); n != 0 {
 		t.Fatalf("%d spurious announcements for a folder that was dropped while missing", n)
@@ -494,7 +537,8 @@ func TestFolderReplacedThroughItsParentIsWatchedAgain(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(400 * time.Millisecond)
+	g.b.wait(t)
+	g.wait(t, 1)
 	n := g.count()
 	if err := os.WriteFile(filepath.Join(dir, "x"), nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -516,7 +560,8 @@ func TestFolderReplacedAtItsPathIsWatchedAgain(t *testing.T) {
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(400 * time.Millisecond)
+	g.b.wait(t)
+	g.wait(t, 1)
 	n := g.count()
 	if err := os.WriteFile(filepath.Join(dir, "x"), nil, 0o600); err != nil {
 		t.Fatal(err)
