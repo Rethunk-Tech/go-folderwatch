@@ -4,8 +4,7 @@
 
 ## Gate
 
-`gate` is the command. Each override in `.gate.toml` is there because a runner
-cannot resolve that check from PATH. The `windows-latest` test job is the only place
+`gate` is the command. The `windows-latest` test job is the only place
 Windows-only behaviour runs.
 
 No test is build-tagged, so both jobs run the same test binary. Three paths only behave differently on Windows, and the Windows job is the only place they are exercised for real:
