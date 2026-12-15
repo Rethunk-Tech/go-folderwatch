@@ -6,6 +6,8 @@ Notable changes to `go-folderwatch`. The format follows
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-15
+
 ### Fixed
 
 - The lint script removes the downloaded `actionlint` before running it.
