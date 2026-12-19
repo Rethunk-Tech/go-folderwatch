@@ -4,8 +4,6 @@ go 1.27
 
 tool github.com/rhysd/actionlint/cmd/actionlint
 
-require github.com/fsnotify/fsnotify v1.10.1
-
 require (
 	github.com/bmatcuk/doublestar/v4 v4.10.0 // indirect
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
